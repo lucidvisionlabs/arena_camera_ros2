@@ -47,7 +47,14 @@ find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(camera_info_manager REQUIRED)
+find_package(nlohmann_json REQUIRED)
 find_package(arena_sdk REQUIRED)
+# trigger_mode runs the synchronized-capture acquisition loop in a std::thread;
+# ensure the threading library is linked explicitly (in addition to what rclcpp
+# propagates).
+find_package(Threads REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS calib3d)
 
 # ------------
 # EXPORT DEPS
@@ -138,12 +145,22 @@ add_executable(${target_name}
 # ROS DEP
 # - this way, it will find our header libs automatically
 # - for Arenasdk the cmake way is used no ament
-ament_target_dependencies(${target_name}  rclcpp 
-                                          std_msgs 
+ament_target_dependencies(${target_name}  rclcpp
+                                          std_msgs
                                           std_srvs
                                           sensor_msgs
+                                          camera_info_manager
                                           arena_sdk
                                           )
+# header-only JSON parser for camera_intrinsics_file
+target_link_libraries(${target_name} nlohmann_json::nlohmann_json)
+
+# std::thread / std::mutex used by the synchronized trigger_mode acquisition
+target_link_libraries(${target_name} Threads::Threads)
+
+target_link_libraries(${target_name}
+	${OpenCV_LIBS}
+)
 
 
 # MV EXEC to lib dir
