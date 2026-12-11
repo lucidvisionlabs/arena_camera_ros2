@@ -301,6 +301,7 @@ Make sure the publisher and any subscriber use matching QoS settings, otherwise 
 - On Ctrl+C, closing the terminal, or any fatal error, the node releases the camera (`DestroyDevice`/`CloseSystem`) before exiting. Previously it aborted or segfaulted, which could leave a camera unusable until power-cycled.
 - In synchronized mode every camera logs its PTP status on each change and warns every 10 s while not synced (`PTP NOT SYNCED: still Uncalibrated for 40 s`).
 - Image `header.stamp` is UTC: the camera's PTP (TAI) time minus 37 s. Action-command scheduling stays on PTP time.
+- **feature_file** (default `""`, off): once all settings are applied, and before triggering starts, save every camera feature to this file (Arena feature stream), including the ones the driver does not set. The log confirms it with `camera settings saved to <file> (<n> ms)`; a failed save only warns.
 
 ---
 

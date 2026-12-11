@@ -141,6 +141,11 @@ void ArenaCameraNode::parse_parameters_()
     // at 30 Hz keep exposure under ~12 ms (the launcher passes 10000).
     exposure_auto_max_us_ = this->declare_parameter("exposure_auto_max", 0.0);
 
+    nextParameterToDeclare = "feature_file";
+    // Save the camera's full settings to this file once the driver has
+    // applied all of them, before the trigger starts. "" (default) = off.
+    feature_file_ = this->declare_parameter("feature_file", std::string(""));
+
     nextParameterToDeclare = "mtu";
     // 0 (default) = leave the packet size to StreamAutoNegotiatePacketSize,
     // which picks jumbo frames when the NIC/switch support them. Forcing 1500
@@ -455,6 +460,10 @@ void ArenaCameraNode::run_()
   // static exposure that did not "take" is visible in the log instead of only
   // in the (too bright) images.
   log_exposure_state_();
+
+  // Before the master's trigger timer exists: on the single-threaded
+  // executor a later save would delay the triggers.
+  save_feature_file_();
 
   if (trigger_mode_activated_) {
     // PTP is enabled in synchronized mode: report its status on every camera.
@@ -1326,6 +1335,28 @@ void ArenaCameraNode::log_exposure_state_()
     }
   } catch (GenICam::GenericException& e) {
     log_warn(std::string("\tcould not read back exposure state: ") + e.what());
+  }
+}
+
+void ArenaCameraNode::save_feature_file_()
+{
+  if (feature_file_.empty())
+    return;
+  const auto t0 = std::chrono::steady_clock::now();
+  try {
+    // All streamable features are selected unless Select() is called.
+    Arena::FeatureStream stream(m_pDevice->GetNodeMap());
+    stream.Write(feature_file_.c_str());
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    log_info("\tcamera settings saved to " + feature_file_ + " (" +
+             std::to_string(ms.count()) + " ms)");
+  } catch (GenICam::GenericException& e) {
+    log_warn("\tcould not save camera settings to " + feature_file_ + ": " +
+             e.what());
+  } catch (std::exception& e) {
+    log_warn("\tcould not save camera settings to " + feature_file_ + ": " +
+             e.what());
   }
 }
 
