@@ -10,6 +10,7 @@
 // std
 #include <atomic>      // std::atomic (acquisition-thread / ptp-lock flags)
 #include <chrono>      //chrono_literals
+#include <condition_variable>  // interruptible sleep in the trigger loop
 #include <cstdint>     // int64_t (action keys / ptp latch value)
 #include <functional>  // std::bind , std::placeholders
 #include <mutex>       // std::mutex (serialize action-command fires)
@@ -47,7 +48,14 @@ class ArenaCameraNode : public rclcpp::Node
     // stream down. join() returns once the loop's current GetImage() returns
     // or times out. For non-action nodes the thread is never started, so
     // joinable() is false and this is a no-op.
-    m_stop_acquisition_ = true;
+    {
+      std::lock_guard<std::mutex> lock(m_stop_mutex_);
+      m_stop_acquisition_ = true;
+    }
+    m_stop_cv_.notify_all();
+    if (m_continuous_trigger_thread_.joinable()) {
+      m_continuous_trigger_thread_.join();
+    }
     if (m_acquisition_thread_.joinable()) {
       m_acquisition_thread_.join();
     }
@@ -87,8 +95,13 @@ class ArenaCameraNode : public rclcpp::Node
   // Service exposed only on the designated action master; fires one
   // synchronized shot across all cameras. Absolute name "/trigger_all".
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr m_trigger_all_srv_;
-  // Optional steady-rate continuous triggering (action master only).
-  rclcpp::TimerBase::SharedPtr m_continuous_trigger_timer_;
+  // Optional steady-rate continuous triggering (action master only). Runs in
+  // its own thread, phased to the PTP time grid (see
+  // continuous_trigger_loop_()); not a host wall timer.
+  std::thread m_continuous_trigger_thread_;
+  // Wakes the trigger loop's sleep early on shutdown.
+  std::mutex m_stop_mutex_;
+  std::condition_variable m_stop_cv_;
   // Action-mode acquisition runs in its own thread so the node can still spin
   // and serve services while waiting for triggered frames.
   std::thread m_acquisition_thread_;
@@ -221,18 +234,25 @@ class ArenaCameraNode : public rclcpp::Node
   void publish_images_();
   // Action-mode acquisition loop (runs in m_acquisition_thread_).
   void publish_images_action_();
-  // Action master only: schedule + broadcast one GigE Vision action command.
-  // single_shot=true rounds up to the next whole second; false steps by the
-  // continuous period.
-  void fire_scheduled_action_command_(bool single_shot);
+  // Latch this device's current PTP time (ns).
+  int64_t latch_ptp_ns_();
+  // Action master only: broadcast one GigE Vision action command that executes
+  // at the absolute PTP time exec_time_ns.
+  void send_action_command_(int64_t exec_time_ns, int64_t latched_ptp_ns,
+                            const char* tag);
+  // Action master only: one synchronized shot at the next whole PTP second
+  // (+ lead).
+  void fire_single_shot_action_command_();
   // Block until this device's PtpStatus settles on "Slave" (or timeout).
   bool wait_for_ptp_lock_();
   // /trigger_all service handler (one synchronized shot).
   void trigger_all_callback_(
       std::shared_ptr<std_srvs::srv::Trigger::Request> request,
       std::shared_ptr<std_srvs::srv::Trigger::Response> response);
-  // Continuous-rate timer handler.
-  void continuous_trigger_timer_callback_();
+  // Continuous-rate trigger loop (runs in m_continuous_trigger_thread_).
+  void continuous_trigger_loop_();
+  // Sleep up to d; returns false if shutdown was requested meanwhile.
+  bool sleep_unless_stopped_(std::chrono::nanoseconds d);
 
   void publish_an_image_on_trigger_(
       std::shared_ptr<std_srvs::srv::Trigger::Request> request,

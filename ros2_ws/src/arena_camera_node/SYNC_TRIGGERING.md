@@ -74,8 +74,10 @@ All of this is gated behind the existing `trigger_mode` parameter; the
    own `PtpStatus` settles on `Slave` (sustained for several reads). Firing before
    lock would latch a meaningless time.
 
-5. **Continuous rate** — `action_trigger_rate:=<Hz>` on the master drives a timer
-   that fires repeatedly for a steady synchronized stream.
+5. **Continuous rate** — `action_trigger_rate:=<Hz>` on the master runs a trigger
+   loop that fires on a fixed grid of the PTP clock: frame *k* executes at
+   `floor(k · 1e9 / rate)` ns of PTP time (whole seconds are always slots for
+   integer rates). See "Continuous frames drifted with the host clock" below.
 
 6. **Transmission staggering (`gev_scftd` / `gev_scpd`)** — see §4; per-camera
    `GevSCFTD` spreads *when each camera transmits* its frame to relieve the host
@@ -88,10 +90,22 @@ whole second** and then stepped from there, so every action command was schedule
 cameras hold only one pending scheduled action**, so all but one were dropped,
 throttling the achieved rate to ~3–4.5 Hz regardless of the requested rate.
 
-The fix: in continuous mode, schedule each trigger just `action_lead_time` ahead
-of a *freshly latched* PTP time, so **exactly one command is in flight** at a
-time. The camera then fires at the timer rate (verified clean 10 Hz, and 30 Hz
+The fix: in continuous mode, schedule each trigger just `action_lead_time` ahead,
+so **exactly one command is in flight** at a time (verified clean 10 Hz, and 30 Hz
 with staggering).
+
+### Continuous frames drifted with the host clock (fixed)
+That fix used a host wall timer and set each execute time to
+`latched PTP + lead`. Cameras stayed synchronized *with each other*, but the
+frame instants followed the host oscillator and timer jitter, so their phase
+drifted against the RTK grandmaster: they looked synced to the system clock.
+
+Now the execute times are slots on the PTP grid, `floor(k · 1e9 / rate)`.
+A dedicated thread sends each slot's command `action_lead_time` before it,
+latching PTP every time, and sleeps until the next slot's send time. The host
+clock only decides when a command is *sent*, never when the cameras *fire*.
+Each slot is sent once; if the host wakes too late (under half the lead left),
+that slot is skipped and logged rather than fired late.
 
 ---
 
@@ -107,8 +121,8 @@ with staggering).
   all cameras and on the fire command, and `ActionCommandTargetIP` is the subnet
   broadcast, so a single packet triggers all six together — no per-camera round
   trips.
-- **One pending action at a time.** Scheduling each continuous trigger only
-  `action_lead_time` ahead matches the camera's single-pending-action model, so
+- **One pending action at a time.** Sending each continuous trigger only
+  `action_lead_time` before its grid slot matches the camera's single-pending-action model, so
   nothing is dropped from a backlog and the requested rate is actually achieved.
 - **`header.stamp` is the capture time.** The driver sets the message stamp from
   `pImage->GetTimestampNs()` (the camera's FrameStart timestamp in PTP/RTK time,
