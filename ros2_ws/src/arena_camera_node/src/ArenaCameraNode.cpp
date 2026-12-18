@@ -1,5 +1,6 @@
 #include <algorithm>  // std::max (ptp-lock attempt count)
 #include <chrono>     // config-step timing
+#include <cmath>      // std::llround (trigger rate in mHz)
 #include <cstring>    // memcopy
 #include <fstream>    // std::ifstream
 #include <stdexcept>  // std::runtime_err
@@ -485,14 +486,11 @@ void ArenaCameraNode::run_()
         std::thread(&ArenaCameraNode::publish_images_action_, this);
 
     if (action_master_ && action_trigger_rate_ > 0.0) {
-      auto period_ns = std::chrono::nanoseconds(
-          static_cast<int64_t>(1e9 / action_trigger_rate_));
-      m_continuous_trigger_timer_ = this->create_wall_timer(
-          period_ns,
-          std::bind(&ArenaCameraNode::continuous_trigger_timer_callback_,
-                    this));
+      m_continuous_trigger_thread_ =
+          std::thread(&ArenaCameraNode::continuous_trigger_loop_, this);
       log_info(std::string("\tcontinuous action triggering enabled at ") +
-               std::to_string(action_trigger_rate_) + " Hz");
+               std::to_string(action_trigger_rate_) +
+               " Hz (aligned to the PTP time grid)");
     }
   }
 }
@@ -591,7 +589,9 @@ bool ArenaCameraNode::wait_for_ptp_lock_()
                                    static_cast<double>(poll_interval.count())));
 
   int consecutive = 0;
-  for (int attempt = 0; attempt < max_attempts && rclcpp::ok(); ++attempt) {
+  for (int attempt = 0;
+       attempt < max_attempts && rclcpp::ok() && !m_stop_acquisition_;
+       ++attempt) {
     std::string status;
     try {
       // [verify] PtpStatus enum string "Slave" on the vehicle SDK.
@@ -622,43 +622,21 @@ bool ArenaCameraNode::wait_for_ptp_lock_()
   return false;
 }
 
-void ArenaCameraNode::fire_scheduled_action_command_(bool single_shot)
+int64_t ArenaCameraNode::latch_ptp_ns_()
 {
-  std::lock_guard<std::mutex> lock(m_fire_mutex_);
-
-  auto deviceNodeMap = m_pDevice->GetNodeMap();
-  auto systemNodeMap = m_pSystem->GetTLSystemNodeMap();
-
   // Latch this device's current PTP time (disciplined to the RTK GPS
   // grandmaster) and read it back in nanoseconds.
+  auto deviceNodeMap = m_pDevice->GetNodeMap();
   Arena::ExecuteNode(deviceNodeMap, "PtpDataSetLatch");
-  const int64_t curr_ptp =
-      Arena::GetNodeValue<int64_t>(deviceNodeMap, "PtpDataSetLatchValue");
+  return Arena::GetNodeValue<int64_t>(deviceNodeMap, "PtpDataSetLatchValue");
+}
 
-  const int64_t lead_ns = static_cast<int64_t>(action_lead_time_ * 1e9);
-  const int64_t one_second_ns = 1000000000LL;
-
-  int64_t exec_time_ns;
-  if (single_shot) {
-    // Round the latched time UP to the next whole second, then add the lead so
-    // even a latch landing just before a second boundary keeps full margin.
-    const int64_t next_second =
-        ((curr_ptp / one_second_ns) + 1) * one_second_ns;
-    exec_time_ns = next_second + lead_ns;
-  } else {
-    // Continuous: schedule just `lead` ahead of the freshly latched time so at
-    // most ONE scheduled action command is pending at the camera. Cameras hold
-    // a single pending scheduled action, so a large lead (e.g. rounding to the
-    // next whole second) backlogs commands that then get dropped, throttling
-    // the rate. Inter-frame spacing follows the trigger timer period; every
-    // shot is still PTP-synchronized across all cameras (they all receive the
-    // same single broadcast with the same execute time).
-    //
-    // lead must exceed the worst-case latch+fire+network latency or the command
-    // arrives after its execute time and is ignored. If you see dropped frames
-    // at high rates, raise action_lead_time (keeping it below 1/rate).
-    exec_time_ns = curr_ptp + lead_ns;
-  }
+void ArenaCameraNode::send_action_command_(int64_t exec_time_ns,
+                                           int64_t latched_ptp_ns,
+                                           const char* tag)
+{
+  std::lock_guard<std::mutex> lock(m_fire_mutex_);
+  auto systemNodeMap = m_pSystem->GetTLSystemNodeMap();
 
   // Configure and fire the broadcast action command on the system nodemap.
   // [verify] the six ActionCommand* system-nodemap node names on the vehicle
@@ -678,8 +656,167 @@ void ArenaCameraNode::fire_scheduled_action_command_(bool single_shot)
 
   log_info(std::string("fired scheduled action command: exec_time(ns, RTK)=") +
            std::to_string(exec_time_ns) +
-           " latched_ptp(ns)=" + std::to_string(curr_ptp) +
-           (single_shot ? " [single shot]" : " [continuous]"));
+           " latched_ptp(ns)=" + std::to_string(latched_ptp_ns) + " [" + tag +
+           "]");
+}
+
+void ArenaCameraNode::fire_single_shot_action_command_()
+{
+  const int64_t curr_ptp = latch_ptp_ns_();
+  const int64_t lead_ns = static_cast<int64_t>(action_lead_time_ * 1e9);
+  const int64_t one_second_ns = 1000000000LL;
+  // Round the latched time UP to the next whole second, then add the lead so
+  // even a latch landing just before a second boundary keeps full margin.
+  const int64_t next_second = ((curr_ptp / one_second_ns) + 1) * one_second_ns;
+  send_action_command_(next_second + lead_ns, curr_ptp, "single shot");
+}
+
+bool ArenaCameraNode::sleep_unless_stopped_(std::chrono::nanoseconds d)
+{
+  std::unique_lock<std::mutex> lock(m_stop_mutex_);
+  return !m_stop_cv_.wait_for(lock, d, [this] {
+    return m_stop_acquisition_.load() || !rclcpp::ok();
+  });
+}
+
+// Continuous triggering, aligned to a fixed grid on the PTP clock.
+//
+// Frame k fires at exactly slot_time(k) = floor(k * 1e9 / rate) ns of PTP time
+// (TAI since the PTP epoch), so the capture instants are pinned to the RTK
+// grandmaster: for integer rates every frame lands on the same sub-second
+// phase, and whole-second boundaries are always slots. The host clock only
+// decides *when we send* each command, never *when the cameras fire*, so host
+// oscillator drift and scheduling jitter no longer leak into frame timing.
+//
+// Each command is sent `action_lead_time` before its slot (as before), which
+// keeps at most ceil(lead / period) commands pending at the cameras -- one when
+// lead < 1/rate, matching LUCID's single-pending-scheduled-action model. After
+// each send, the loop sleeps (on the host steady clock) until the next slot's
+// send time, measured from the PTP latch it just took; the host clock only has
+// to be accurate over one period, and every iteration re-latches PTP.
+//
+// If a send arrives too late (less than half the lead left before its slot),
+// that slot is skipped instead of being fired with too little margin, and the
+// drop is logged. Slots are never fired twice.
+void ArenaCameraNode::continuous_trigger_loop_()
+{
+  // Rate as an exact integer in millihertz, so slot times are computed with
+  // integer arithmetic (no rounding error builds up, even for e.g. 3 Hz).
+  const int64_t rate_mhz =
+      static_cast<int64_t>(std::llround(action_trigger_rate_ * 1000.0));
+  if (rate_mhz <= 0) {
+    log_err("continuous trigger: action_trigger_rate too small; not starting");
+    return;
+  }
+  constexpr __int128 kNsPerSecTimesMhz = static_cast<__int128>(1000000000000LL);
+  // PTP time of slot k (floor). Monotonic in k.
+  auto slot_time = [&](int64_t k) -> int64_t {
+    return static_cast<int64_t>(static_cast<__int128>(k) * kNsPerSecTimesMhz /
+                                rate_mhz);
+  };
+  // Smallest k with slot_time(k) >= t (t >= 0).
+  auto first_slot_at_or_after = [&](int64_t t) -> int64_t {
+    const __int128 num = static_cast<__int128>(t) * rate_mhz;
+    return static_cast<int64_t>((num + kNsPerSecTimesMhz - 1) /
+                                kNsPerSecTimesMhz);
+  };
+
+  const int64_t period_ns = slot_time(1);
+  const int64_t lead_ns = static_cast<int64_t>(action_lead_time_ * 1e9);
+  // Minimum margin a command must still have before its execute time;
+  // anything later is skipped rather than risk arriving after it.
+  const int64_t min_margin_ns = lead_ns / 2;
+  if (lead_ns >= period_ns) {
+    log_warn(
+        "continuous trigger: action_lead_time >= 1/action_trigger_rate, so "
+        "more than one scheduled action will be pending at the cameras; "
+        "lower action_lead_time if frames are dropped");
+  }
+
+  int64_t last_k = -1;  // last slot sent; -1 = (re)start
+  int64_t sent = 0;
+  int64_t skipped = 0;
+  auto last_skip_log = std::chrono::steady_clock::now() - std::chrono::hours(1);
+
+  while (rclcpp::ok() && !m_stop_acquisition_) {
+    // Gate on PTP lock (re-checked after a PTP restart clears m_ptp_locked_).
+    if (!m_ptp_locked_) {
+      if (!wait_for_ptp_lock_()) {
+        log_warn("continuous trigger: PTP not locked yet; retrying");
+        if (!sleep_unless_stopped_(std::chrono::seconds(1))) break;
+        continue;
+      }
+      last_k = -1;  // the PTP clock may have stepped: re-anchor on the grid
+    }
+
+    try {
+      const int64_t curr_ptp = latch_ptp_ns_();
+      const auto host_at_latch = std::chrono::steady_clock::now();
+
+      int64_t k;
+      if (last_k < 0) {
+        k = first_slot_at_or_after(curr_ptp + lead_ns);
+      } else {
+        k = last_k + 1;
+        if (slot_time(k) - curr_ptp < min_margin_ns) {
+          // Woke too late for slot k (or the PTP time jumped): skip ahead to
+          // the first slot we can still reach with full lead.
+          const int64_t next_k = first_slot_at_or_after(curr_ptp + lead_ns);
+          skipped += next_k - k;
+          k = next_k;
+          const auto now = std::chrono::steady_clock::now();
+          if (now - last_skip_log > std::chrono::seconds(5)) {
+            log_warn("continuous trigger: woke too late, skipped slot(s); "
+                     "total skipped=" + std::to_string(skipped) +
+                     " sent=" + std::to_string(sent));
+            last_skip_log = now;
+          }
+        } else if (slot_time(k) - curr_ptp > lead_ns + period_ns) {
+          // Woke early (should not happen: host steady clock vs PTP over one
+          // period is ppm-level). Do not send yet; that would stack a second
+          // pending command. Sleep until slot k's send time and retry.
+          const auto wait = std::chrono::nanoseconds(slot_time(k) - lead_ns -
+                                                     curr_ptp);
+          if (!sleep_unless_stopped_(wait)) break;
+          continue;
+        }
+      }
+
+      const int64_t exec_time_ns = slot_time(k);
+      if (last_k < 0 || exec_time_ns - curr_ptp > lead_ns) {
+        // First slot after (re)start may be up to one period beyond the lead:
+        // sleep until its send time so we keep the normal lead.
+        const int64_t wait_ns = exec_time_ns - lead_ns - curr_ptp;
+        if (wait_ns > 0) {
+          const auto wake =
+              host_at_latch + std::chrono::nanoseconds(wait_ns);
+          if (!sleep_unless_stopped_(wake - std::chrono::steady_clock::now()))
+            break;
+        }
+      }
+
+      send_action_command_(exec_time_ns, curr_ptp, "continuous");
+      last_k = k;
+      ++sent;
+
+      // Sleep until slot k+1's send time (lead before it), measured on the
+      // host steady clock from the latch above. Over one period the host/PTP
+      // rate difference is negligible, and the next iteration re-latches.
+      const int64_t next_send_ptp = slot_time(k + 1) - lead_ns;
+      const auto wake =
+          host_at_latch + std::chrono::nanoseconds(next_send_ptp - curr_ptp);
+      const auto now = std::chrono::steady_clock::now();
+      if (wake > now && !sleep_unless_stopped_(wake - now)) break;
+    } catch (GenICam::GenericException& e) {
+      log_warn(std::string("continuous fire GenICam exception: ") + e.what());
+      last_k = -1;
+      if (!sleep_unless_stopped_(std::chrono::nanoseconds(period_ns))) break;
+    } catch (std::exception& e) {
+      log_warn(std::string("continuous fire exception: ") + e.what());
+      last_k = -1;
+      if (!sleep_unless_stopped_(std::chrono::nanoseconds(period_ns))) break;
+    }
+  }
 }
 
 void ArenaCameraNode::trigger_all_callback_(
@@ -702,7 +839,7 @@ void ArenaCameraNode::trigger_all_callback_(
   }
 
   try {
-    fire_scheduled_action_command_(true);
+    fire_single_shot_action_command_();
     response->success = true;
     response->message =
         "scheduled action command fired (single synchronized shot)";
@@ -718,21 +855,6 @@ void ArenaCameraNode::trigger_all_callback_(
     response->message =
         std::string("exception while firing action command: ") + e.what();
     log_warn(response->message);
-  }
-}
-
-void ArenaCameraNode::continuous_trigger_timer_callback_()
-{
-  if (!wait_for_ptp_lock_()) {
-    log_warn("continuous trigger: PTP not locked yet; skipping this tick");
-    return;
-  }
-  try {
-    fire_scheduled_action_command_(false);
-  } catch (GenICam::GenericException& e) {
-    log_warn(std::string("continuous fire GenICam exception: ") + e.what());
-  } catch (std::exception& e) {
-    log_warn(std::string("continuous fire exception: ") + e.what());
   }
 }
 
@@ -1437,7 +1559,7 @@ void ArenaCameraNode::set_nodes_action_trigger_mode_()
   ARENA_TIMED("TriggerSource", 100, Arena::SetNodeValue<GenICam::gcstring>(nodemap, "TriggerSource", "Action0"));
 
   // Action command configuration. These keys/mask MUST be identical on all six
-  // cameras and on the fire command (see fire_scheduled_action_command_()).
+  // cameras and on the fire command (see send_action_command_()).
   ARENA_TIMED("ActionUnconditionalMode", 100, Arena::SetNodeValue<GenICam::gcstring>(nodemap, "ActionUnconditionalMode",
                                          "On"));
   ARENA_TIMED("ActionSelector", 100, Arena::SetNodeValue<int64_t>(nodemap, "ActionSelector", 0));

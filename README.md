@@ -196,7 +196,7 @@ These parameters enable frame-accurate synchronized capture across multiple came
   - Default: `0.05`
 
 - **action_trigger_rate**
-  - Continuous trigger rate in Hz (double). When `> 0`, the master fires action commands automatically at this rate.
+  - Continuous trigger rate in Hz (double). When `> 0`, the master fires action commands automatically at this rate, on a fixed grid of the PTP clock (frame *k* at `floor(k * 1e9 / rate)` ns), so frame times track the grandmaster, not the host clock.
   - When `0` (default), only manual `/trigger_all` calls fire the command.
   - Default: `0.0`
 
