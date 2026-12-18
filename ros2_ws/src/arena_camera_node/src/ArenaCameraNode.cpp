@@ -431,15 +431,10 @@ void ArenaCameraNode::run_()
     }
   }
 
-  log_info("\tset_nodes_ complete, starting stream...");
-  m_pDevice->StartStream();
-  log_info("\tstream started");
-
   if (is_passed_target_brightness_ && !is_passed_exposure_time_) {
-    // Autoexposure mode: converge once on the startup scene, then lock. NOTE
-    // this locks at whatever the lighting was at launch -- if the scene gets
-    // brighter later in the run (shade -> sun) the frames blow out. Use a
-    // static exposure_time for runs where that matters.
+    // Autoexposure mode: continuous auto exposure, capped at
+    // exposure_auto_max_us_. Set before StartStream so the feature file
+    // saved below records it.
     if (exposure_auto_max_us_ > 0.0) {
       // [verify] LUCID node names; guarded so an unsupported camera just warns.
       try {
@@ -457,14 +452,19 @@ void ArenaCameraNode::run_()
     log_info("\tExposureAuto set to Continuous (capped)");
   }
 
+  // Must run before StartStream: the camera locks DeviceFeaturePersistenceStart
+  // (used by FeatureStream::Write) while streaming. Also keeps the save ahead of
+  // the master's trigger timer on the single-threaded executor.
+  save_feature_file_();
+
+  log_info("\tset_nodes_ complete, starting stream...");
+  m_pDevice->StartStream();
+  log_info("\tstream started");
+
   // Read back what the camera is actually doing now that it is streaming, so a
   // static exposure that did not "take" is visible in the log instead of only
   // in the (too bright) images.
   log_exposure_state_();
-
-  // Before the master's trigger timer exists: on the single-threaded
-  // executor a later save would delay the triggers.
-  save_feature_file_();
 
   if (trigger_mode_activated_) {
     // PTP is enabled in synchronized mode: report its status on every camera.
