@@ -112,6 +112,8 @@ class ArenaCameraNode : public rclcpp::Node
   double exposure_auto_lock_after_s_ = 0.0;
   bool m_exposure_auto_checked_ = false;
   double exposure_auto_max_us_ = 0.0;
+  // File for this camera's full settings (feature_file parameter; "" = off).
+  std::string feature_file_;
   // Serializes manual (/trigger_all) and continuous-timer fires.
   std::mutex m_fire_mutex_;
 
@@ -209,6 +211,8 @@ class ArenaCameraNode : public rclcpp::Node
   // Log ExposureAuto/ExposureTime/GainAuto/Gain/Gamma as the camera reports
   // them after StartStream; errors if static exposure did not take.
   void log_exposure_state_();
+  // Write every camera feature to feature_file_ (Arena feature stream).
+  void save_feature_file_();
   void set_nodes_reverse_();
   void set_nodes_trigger_mode_();
   void set_nodes_action_trigger_mode_();
